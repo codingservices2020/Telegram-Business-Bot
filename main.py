@@ -1,15 +1,12 @@
 import sys
 import subprocess
 import os
-
+from decimal import Decimal, InvalidOperation
 # Auto-install dependencies if running in an environment that lacks them
 try:
     import requests
     import httpx
-    try:
-        import pymupdf as fitz
-    except ImportError:
-        import fitz
+    import pymupdf as fitz
     import PyPDF2
     import telegram
     import firebase_admin
@@ -29,21 +26,37 @@ except ModuleNotFoundError:
         print(f"Error installing dependencies: {e}", file=sys.stderr)
         sys.exit(1)
 
-from pathlib import Path
-from dotenv import load_dotenv
-
-ENV_PATH = Path(__file__).resolve().parent / ".env"
-load_dotenv(dotenv_path=ENV_PATH)
-
-import warnings
-warnings.filterwarnings("ignore", category=DeprecationWarning)
-warnings.filterwarnings("ignore", message=".*The `fitz` API is deprecated.*")
-warnings.filterwarnings("ignore", category=UserWarning, module="fitz")
-
 import json
 import logging
+# from locale import currency
 
-# Enable logging to both console and a file immediately
+import requests
+import httpx
+import uuid
+import asyncio
+import fitz  # PyMuPDF
+from PyPDF2 import PdfReader, PdfWriter  # Required for sign_pdf
+from firebase_db import save_report_links, load_report_links, remove_report_links, save_user_data, load_user_data, \
+    get_latest_users, remove_user_data
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyParameters, KeyboardButton
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler, \
+    CallbackQueryHandler  # , CallbackContext, TypeHandler
+from telegram_storage import store_report, deliver_report, describe_reports
+from html import escape
+from urllib.parse import quote
+
+import warnings
+from keep_alive import keep_alive
+
+keep_alive()
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+# Enable logging to both console and a file
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -53,52 +66,14 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
-
-# from locale import currency
-
-import io
-import requests
-import httpx
-import uuid
-import asyncio
-try:
-    import pymupdf as fitz
-except ImportError:
-    import fitz
-from PyPDF2 import PdfReader, PdfWriter  # Required for sign_pdf
-from firebase_db import save_report_links, load_report_links, remove_report_links, save_user_data, load_user_data, \
-    get_latest_users, remove_user_data
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyParameters, KeyboardButton
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler, \
-    CallbackQueryHandler  # , CallbackContext, TypeHandler
-
-# Cloud Storage Providers (Google Drive primary, pCloud fallback)
-google_drive_files = None
-try:
-    import google_drive_files
-    logger.info("✅ Google Drive module initialized successfully.")
-except Exception as e:
-    logger.error(f"❌ Failed to load google_drive_files: {e}", exc_info=True)
-
-pcloud_utils = None
-try:
-    import pcloud_utils
-    logger.info("✅ pCloud module initialized successfully.")
-except Exception as e:
-    logger.error(f"❌ Failed to load pcloud_utils: {e}", exc_info=True)
-
-
-from keep_alive import keep_alive
-
-keep_alive()
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # Load environment variables
 TOKEN = os.getenv("TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID")
 PDF_PASSWORD = os.getenv("PDF_PASSWORD")
 SIGN_TEXT_1 = os.getenv("SIGN_TEXT_1")
 URL = f'https://api.telegram.org/bot{TOKEN}/getUpdates'
-GDRIVE_FOLDER_ID = os.getenv("GDRIVE_FOLDER_ID")
 RAZORPAY_PAYMENT_URL = os.getenv('RAZORPAY_PAYMENT_URL')
 RAZORPAY_USD_PAYMENT_URL = os.getenv('RAZORPAY_USD_PAYMENT_URL') or os.getenv('RAZORPAY_PAYMENT_URL')
 PAYMENT_CAPTURED_DETAILS_URL = os.getenv('PAYMENT_CAPTURED_DETAILS_URL')
@@ -128,6 +103,7 @@ OUTPUT_FOLDER = "edited_pdfs"
 os.makedirs(INPUT_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
+code = None
 # Custom Emoji HTML strings for messages
 UPLOAD_EMOJI = '<tg-emoji emoji-id="6109429315990981798">⬆️</tg-emoji>'
 REPORTS_EMOJI = '<tg-emoji emoji-id="5282843764451195532">📜</tg-emoji>'
@@ -155,19 +131,18 @@ TELEGRAM_EMOJI = '<tg-emoji emoji-id="5165976888283234815">Telegram</tg-emoji>'
 
 # Button texts and KeyboardButton definitions with Telegram Custom Emojis
 CANCEL_BUTTON_TEXT = "Cancel"
-CANCEL_BUTTON = KeyboardButton(CANCEL_BUTTON_TEXT, icon_custom_emoji_id="5240241223632954241")
+CANCEL_BUTTON = KeyboardButton(CANCEL_BUTTON_TEXT, api_kwargs={"icon_custom_emoji_id": "5240241223632954241"})
 
-START_BUTTON = f"{BOT_EMOJI} Start the Bot"
+START_BUTTON = KeyboardButton("Start the Bot", api_kwargs={"icon_custom_emoji_id": "5372981976804366741"})
 
 UPLOAD_BUTTON_TEXT = "Upload"
-UPLOAD_BUTTON = KeyboardButton(UPLOAD_BUTTON_TEXT, icon_custom_emoji_id="6109429315990981798")
+UPLOAD_BUTTON = KeyboardButton(UPLOAD_BUTTON_TEXT, api_kwargs={"icon_custom_emoji_id": "6109429315990981798"})
 
 SHOW_REPORTS_BUTTON_TEXT = "Show Reports"
-SHOW_REPORTS_BUTTON = KeyboardButton(SHOW_REPORTS_BUTTON_TEXT, icon_custom_emoji_id="5282843764451195532")
+SHOW_REPORTS_BUTTON = KeyboardButton(SHOW_REPORTS_BUTTON_TEXT, api_kwargs={"icon_custom_emoji_id": "5282843764451195532"})
 
 SHOW_USERS_BUTTON_TEXT = "Show Users"
-SHOW_USERS_BUTTON = KeyboardButton(SHOW_USERS_BUTTON_TEXT, icon_custom_emoji_id="5461117441612462242")
-
+SHOW_USERS_BUTTON = KeyboardButton(SHOW_USERS_BUTTON_TEXT, api_kwargs={"icon_custom_emoji_id": "5461117441612462242"})
 
 
 def is_valid_url(url):
@@ -261,131 +236,9 @@ def sign_pdf(pdf_file_path):
     return signed_pdf_path
 
 
-async def is_user_subscribed(context: ContextTypes.DEFAULT_TYPE, channel_id, user_id) -> bool:
-    """Check if a user is already a member/admin/owner of the specified channel."""
-    target_channel = channel_id or os.getenv("CHANNEL_ID")
-    if not target_channel:
-        try:
-            load_dotenv(dotenv_path=ENV_PATH, override=True)
-            target_channel = os.getenv("CHANNEL_ID")
-        except Exception:
-            pass
-
-    if not target_channel:
-        target_channel = "-1001884223394"
-
-    if isinstance(target_channel, str):
-        target_channel = target_channel.strip().strip("'\"")
-
-    # If it's a URL like https://t.me/username, extract @username
-    if isinstance(target_channel, str) and "t.me/" in target_channel:
-        part = target_channel.split("t.me/")[-1].strip("/")
-        if not part.startswith("+"):
-            target_channel = f"@{part}"
-
-    try:
-        user_id_int = int(str(user_id).strip())
-    except (ValueError, TypeError):
-        logger.warning(f"Invalid user_id for subscription check: {user_id}")
-        return False
-
-    # Candidate representations for Telegram channel ID
-    channel_candidates = []
-    if isinstance(target_channel, int):
-        channel_candidates.append(target_channel)
-        if target_channel > 0:
-            channel_candidates.append(int(f"-100{target_channel}"))
-    elif isinstance(target_channel, str):
-        if target_channel.startswith("@"):
-            channel_candidates.append(target_channel)
-        elif target_channel.lstrip("-").isdigit():
-            val = int(target_channel)
-            channel_candidates.append(val)
-            if val > 0:
-                channel_candidates.append(int(f"-100{val}"))
-            elif not target_channel.startswith("-100"):
-                channel_candidates.append(int(f"-100{target_channel.lstrip('-')}"))
-        else:
-            channel_candidates.append(target_channel)
-
-    member = None
-    last_err = None
-    successful_channel = None
-
-    for cand in channel_candidates:
-        try:
-            member = await context.bot.get_chat_member(chat_id=cand, user_id=user_id_int)
-            successful_channel = cand
-            break
-        except Exception as e:
-            last_err = e
-            logger.debug(f"get_chat_member failed with candidate {cand}: {e}")
-
-    if member is None:
-        logger.warning(f"⚠️ Error checking channel membership for user {user_id} in channel {target_channel}: {last_err}")
-        return False
-
-    status = getattr(member, 'status', None)
-    if hasattr(status, 'value'):
-        status_val = str(status.value).lower()
-    else:
-        status_val = str(status).lower() if status else ""
-
-    type_name = type(member).__name__.lower()
-    logger.info(f"Channel membership check: user_id={user_id}, channel={successful_channel}, status='{status_val}', type='{type_name}'")
-
-    if any(k in status_val for k in ["member", "administrator", "creator", "owner"]) or any(k in type_name for k in ["member", "administrator", "owner"]):
-        if "left" not in status_val and "kicked" not in status_val and "banned" not in status_val:
-            return True
-
-    if "restricted" in status_val:
-        return getattr(member, 'is_member', True)
-
-    return False
-
-
 async def verify_payment(chat_id, payment_amount):
     max_retries = 3
     retry_delay = 2.0  # seconds
-
-    def _matches_user(entry, target_id):
-        target_str = str(target_id).strip()
-        # 1. Check known keys that may hold user ID / chat ID / telegram ID
-        for key in ('user_id', '.', 'chat_id', 'telegram_id', 'userid', 'Telegram ID', 'User ID', 'telegram', 'id'):
-            val = entry.get(key)
-            if val is not None and str(val).strip() == target_str:
-                return True
-        # 2. Case-insensitive / whitespace-stripped key check
-        for k, v in entry.items():
-            k_clean = str(k).strip().lower().replace('_', '').replace(' ', '')
-            if k_clean in ('userid', '.', 'chatid', 'telegramid', 'telegram', 'id'):
-                if str(v).strip() == target_str:
-                    return True
-        # 3. Value check: Does any field contain target_id? (excluding non-ID fields like email, name, service)
-        for k, v in entry.items():
-            if str(k).lower() in ('email', 'service', 'name'):
-                continue
-            if str(v).strip() == target_str:
-                return True
-        return False
-
-    def _matches_amount(entry, expected_amt):
-        amt_val = entry.get('amount')
-        if amt_val is None:
-            return False
-        s_entry = str(amt_val).strip()
-        s_expected = str(expected_amt).strip()
-        if s_entry == s_expected:
-            return True
-        # Float comparison if string contains currency or decimals (e.g. 2.00 vs 2)
-        try:
-            clean_entry = ''.join(c for c in s_entry if c.isdigit() or c == '.')
-            clean_exp = ''.join(c for c in s_expected if c.isdigit() or c == '.')
-            if clean_entry and clean_exp:
-                return float(clean_entry) == float(clean_exp)
-        except Exception:
-            pass
-        return False
 
     for attempt in range(max_retries):
         try:
@@ -398,24 +251,55 @@ async def verify_payment(chat_id, payment_amount):
 
                 if isinstance(data, list):
                     for entry in data:
-                        if _matches_user(entry, chat_id) and _matches_amount(entry, payment_amount):
-                            logger.info(f"Payment verified for user {chat_id} (amount {payment_amount})")
-                            return True
-                logger.info(f"No matching payment details found in SheetDB (attempt {attempt + 1}/{max_retries}).")
+                        try:
+                            sheet_user_id = str(entry.get("user_id", "")).strip()
+                            sheet_amount = Decimal(str(entry.get("amount", "")).strip())
+                            expected_amount = Decimal(str(payment_amount).strip())
+
+                            if sheet_user_id == str(chat_id).strip():
+                                if sheet_amount == expected_amount:
+                                    return entry
+                        except (InvalidOperation, ValueError):
+                            continue
+                logger.info("No matching payment details found in SheetDB.")
+                return False
         except httpx.HTTPStatusError as err:
             logger.warning(f"HTTP error during payment verification (attempt {attempt + 1}/{max_retries}): {err}")
         except httpx.RequestError as err:
             logger.warning(
                 f"Request error / SSL error during payment verification (attempt {attempt + 1}/{max_retries}): {err}")
-        except Exception as err:
-            logger.warning(
-                f"Unexpected error during payment verification (attempt {attempt + 1}/{max_retries}): {err}")
 
         if attempt < max_retries - 1:
             await asyncio.sleep(retry_delay)
 
     logger.error("Max retries exceeded or error occurred during payment verification.")
     return False
+
+
+async def delete_verified_payment(entry):
+    """After delivery, delete ALL SheetDB rows with the verified amount.
+
+    This intentionally includes other users with the same stored amount.
+    """
+    try:
+        base = PAYMENT_CAPTURED_DETAILS_URL.rstrip("/")
+        amount = str(entry.get("amount", "")).strip()
+        if not amount or not Decimal(amount).is_finite() or Decimal(amount) <= 0:
+            raise ValueError("Invalid verified payment amount")
+        url = f"{base}/amount/{quote(amount, safe='')}"
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.delete(url)
+            response.raise_for_status()
+            deleted = int(response.json().get("deleted", 0))
+            if deleted < 1:
+                raise ValueError("SheetDB confirmed zero deleted rows")
+            logger.info("SheetDB deleted %s payment row(s) for amount %s after delivery to user %s",
+                        deleted, amount, entry.get("user_id"))
+            return True
+    except Exception as exc:
+        logger.warning("Payment cleanup failed for user %s: %s - %s",
+                       entry.get("user_id"), type(exc).__name__, str(exc))
+        return False
 
 
 def process_all_files(context, do_sign):
@@ -725,11 +609,11 @@ async def handle_all_updates(update: Update, context: ContextTypes.DEFAULT_TYPE)
             err_msg = str(e)
             admin_advice = ""
             if "business_peer_invalid" in err_msg.lower():
-                admin_advice = f"\n\n{BULB_EMOJI} <b>Tip:</b> Please check if your bot has 'Can Reply' toggled ON in your Telegram app: <b>Settings -> Business -> Chatbots</b>."
+                admin_advice = f"\n\n💡 <b>Tip:</b> Please check if your bot has 'Can Reply' toggled ON in your Telegram app: <b>Settings -> Business -> Chatbots</b>."
             try:
                 await context.bot.send_message(
                     chat_id=ADMIN_ID,
-                    text=f"{WARNING_EMOJI} <b>Error in document handler:</b>\n{err_msg}{admin_advice}\n\nUser ID: `{bm.chat.id}`",
+                    text=f"{WARNING_EMOJI} <b>Error in document handler:</b>\n{escape(err_msg)}{admin_advice}\n\nUser ID: `{bm.chat.id}`",
                     parse_mode="HTML"
                 )
             except Exception as notify_err:
@@ -864,11 +748,11 @@ async def handle_multiple_files(update: Update, context: ContextTypes.DEFAULT_TY
     # Step 7: Check if all files are received
     if len(context.user_data.get("raw_files", [])) >= context.user_data["upload_limit"]:
         await update.message.reply_text(f"{GREEN_TICK_EMOJI} All files received. \n"
-                                        f"{MONEY_EMOJI} Now enter payment amount:", parse_mode="HTML")
+                                        f"{MONEY_EMOJI} Now enter payment amount (in {currency}):", parse_mode="HTML")
         return WAITING_FOR_PAYMENT
 
     await update.message.reply_text(
-        f"{PDF_SYMBOL_EMOJI} File <b>{document.file_name}</b> received. Send next file...",
+        f"{PDF_SYMBOL_EMOJI} File <b>{escape(document.file_name)}</b> received. Send next file...",
         parse_mode="HTML"
     )
     return COLLECTING_FILES
@@ -941,7 +825,7 @@ async def receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await update.message.reply_text(
-        f"<tg-emoji emoji-id='5458382591121964689'>✍️</tg-emoji> *Do you want to Sign this report?*",
+        f"<tg-emoji emoji-id='5458382591121964689'>✍️</tg-emoji> <b>Do you want to Sign this report?</b>",
         reply_markup=reply_markup,
         parse_mode="HTML"
     )
@@ -1016,10 +900,10 @@ async def handle_user_suggestion(update: Update, context: ContextTypes.DEFAULT_T
     ]
 
     await query.edit_message_text(
-        f"👤 Selected: {name} ({uid})\n\n"
-        "🖊️ *Do you want to Sign this report?*",
+        f"👤 Selected: {escape(name)} ({uid})\n\n"
+        "🖊️ <b>Do you want to Sign this report?</b>",
         reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
 
     return WAITING_FOR_SIGN_CONFIRMATION
@@ -1034,9 +918,8 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_id:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"{CROSS_EMOJI} User ID not found.",
-            reply_markup=get_admin_keyboard(),
-            parse_mode="HTML"
+            text=f"{CROSS_EMOJI} User ID not found.", parse_mode="HTML",
+            reply_markup=get_admin_keyboard()
         )
         cleanup_conversation_state(context)
         return ConversationHandler.END
@@ -1056,116 +939,43 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "files" not in context.user_data or not context.user_data["files"]:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"{CROSS_EMOJI} No files found.",
-            reply_markup=get_admin_keyboard(),
-            parse_mode="HTML"
+            text=f"{CANCEL_EMOJI} No files found.", parse_mode="HTML",
+            reply_markup=get_admin_keyboard()
         )
         cleanup_conversation_state(context)
         return ConversationHandler.END
 
-    if google_drive_files:
-        initial_text = f"{RECYCLE_EMOJI} Uploading file to Google Drive..."
-    elif pcloud_utils:
-        initial_text = f"{RECYCLE_EMOJI} Uploading file to pCloud Storage..."
-    else:
-        initial_text = f"{RECYCLE_EMOJI} Uploading file to Cloud Storage..."
-
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=initial_text,
-        reply_markup=get_cancel_keyboard(),
-        parse_mode="HTML"
-    )
-
-    files_uploaded = []
-    providers_used = []
-    error_occurred = None
-    preferred_provider = None
-
-    for path, _ in context.user_data["files"]:
-        try:
-            file_info, provider, switched, prov_key = await upload_to_storage_with_fallback(
-                file_path=path,
-                user_name=name,
-                user_id=user_id,
-                preferred_provider=preferred_provider
-            )
-            if prov_key:
-                preferred_provider = prov_key
-
-            if switched and preferred_provider:
-                try:
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=f"{WARNING_EMOJI} Notice: Storing file via <b>{provider}</b>...",
-                        parse_mode="HTML"
-                    )
-                except Exception as notify_err:
-                    logger.debug(f"Could not send fallback switch notification: {notify_err}")
-
-            if file_info:
-                files_uploaded.append(file_info)
-                if provider not in providers_used:
-                    providers_used.append(provider)
-        except Exception as e:
-            error_occurred = e
-            break
-
-    if not files_uploaded:
-        err_msg = str(error_occurred) if error_occurred else "Unknown error"
-        admin_advice = ""
-        if "invalid_grant" in err_msg.lower() or "account not found" in err_msg.lower():
-            admin_advice = (
-                "\n\n🔑 <b>Google Auth Issue:</b>\n"
-                "Google OAuth credentials may have expired or need refreshing.\n"
-                "Please verify token.json or GOOGLE_OAUTH_* in .env."
-            )
-        elif "pcloud" in err_msg.lower() and ("credentials" in err_msg.lower() or "password" in err_msg.lower()):
-            admin_advice = (
-                "\n\n🔑 <b>pCloud Auth Issue:</b>\n"
-                "Please verify PCLOUD_EMAIL and PCLOUD_PASSWORD in .env."
-            )
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"{CROSS_EMOJI} <b>Upload failed across cloud providers.</b>\n\nError Details:\n<code>{err_msg}</code>{admin_advice}",
-            reply_markup=get_admin_keyboard(),
-            parse_mode="HTML"
-        )
+    await context.bot.send_message(chat_id=chat_id, text=f"{RECYCLE_EMOJI} Uploading reports to Telegram...", parse_mode="HTML")
+    files = []
+    try:
+        for path, _ in context.user_data["files"]:
+            files.append(await store_report(context.bot, path))
+        save_report_links(user_id, amount, [], region,
+                          business_connection_id=business_conn_id, files=files)
+    except Exception as exc:
+        logger.exception("Telegram storage or database save failed")
+        await context.bot.send_message(chat_id=chat_id,
+            text=f"{CROSS_EMOJI} Upload failed: {escape(str(exc))}. No payment notification sent.", parse_mode="HTML",
+            reply_markup=get_admin_keyboard())
         cleanup_conversation_state(context)
         return ConversationHandler.END
-
-    save_report_links(
-        user_id=user_id,
-        amount=amount,
-        links=[],
-        region=region,
-        business_connection_id=business_conn_id,
-        files=files_uploaded
-    )
-
     global report_links
     report_links = load_report_links()
+    links_formatted = describe_reports({"files": files})
 
     if region == "indian":
         payment_amount = f"Rs {amount}/-"
     else:
         payment_amount = f"${amount}"
 
-    storage_display = ", ".join(providers_used) if providers_used else "Cloud Storage"
-    files_formatted = "\n".join(
-        [f"{PDF_FILE_EMOJI} File {i + 1}: <b>{f.get('file_name', 'Report')}</b> ({f.get('provider', 'cloud')})"
-         for i, f in enumerate(files_uploaded)]
-    )
-
     await context.bot.send_message(
         chat_id=chat_id,
         text=(
             f"<b>{CRACKER_EMOJI}REPORT UPLOADED SUCCESSFULLY!{CRACKER_EMOJI}</b>\n\n"
-            f"<tg-emoji emoji-id='5818715087237549366'>👤</tg-emoji> <b>Name:</b> <a href='tg://user?id={user_id}'>{name}</a>\n"
-            f"<tg-emoji emoji-id='4947513368182260483'>☁️</tg-emoji> <b>Storage:</b> {storage_display} (Stored Privately)\n"
-            f"{MONEY_EMOJI} <b>Amount:</b> {payment_amount}\n\n"
-            f"<tg-emoji emoji-id='4947513368182260483'>📁</tg-emoji> <b>Stored Files:</b>\n{files_formatted}\n\n"
-            f"<i>Files will be downloaded from cloud and delivered as PDF documents upon payment verification.</i>"
+            f"<tg-emoji emoji-id='5818715087237549366'>👤</tg-emoji> <b>Name:</b> <a href='tg://user?id={user_id}'>{escape(name)}</a>\n"
+            f"{MONEY_EMOJI} <b>Amount:</b> {escape(payment_amount)}\n\n"
+            f"<tg-emoji emoji-id='4947513368182260483'>📁</tg-emoji> <b>Stored Files:</b>\n{links_formatted}\n\n"
+            f"<i>Files are stored privately in Telegram and delivered upon payment verification.</i>"
         ),
         parse_mode="HTML",
         reply_markup=get_admin_keyboard()
@@ -1186,7 +996,7 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id=user_id,
             text=f"<b>{CRACKER_EMOJI}REPORT IS READY{CRACKER_EMOJI}</b>\n\n"
                  f"Please, click on the button below and make the payment of"
-                 f" <b>{payment_amount}</b> to receive your report.",
+                 f" <b>{escape(payment_amount)}</b> to download your report.",
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
@@ -1199,135 +1009,14 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id=user_id,
             text=f"<b>{CRACKER_EMOJI}REPORT IS READY{CRACKER_EMOJI}</b>\n\n"
                  f"Please, click on the button below and make the payment of"
-                 f" <b>{payment_amount}</b> to receive your report.",
+                 f" <b>{escape(payment_amount)}</b> to download your report.",
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
         logger.info(f"Sent report ready message to {user_id} directly (fallback)")
-
     # remove_user_data(user_id)
     cleanup_conversation_state(context)
     return ConversationHandler.END
-
-
-async def upload_to_storage_with_fallback(file_path, user_name, user_id, preferred_provider=None):
-    """
-    Upload file privately to cloud storage with automatic fallback across providers:
-    Google Drive -> pCloud
-    Returns:
-        tuple: (file_info_dict, provider_name, switched_to_fallback, actual_provider_key)
-        file_info_dict format: {"file_id": ..., "file_name": ..., "provider": "google_drive" | "pcloud"}
-    """
-    global google_drive_files, pcloud_utils
-    folder_name = f"{user_name} ({user_id})"
-    errors = {}
-    switched = False
-
-    # Retry loading pcloud_utils dynamically if needed
-    if pcloud_utils is None:
-        try:
-            import pcloud_utils as pcu
-            pcloud_utils = pcu
-        except Exception as pe:
-            logger.debug(f"pcloud_utils import retry failed: {pe}")
-
-    providers_order = ["google_drive", "pcloud"]
-    if preferred_provider in providers_order:
-        providers_order.remove(preferred_provider)
-        providers_order.insert(0, preferred_provider)
-
-    for prov in providers_order:
-        if prov == "google_drive":
-            if google_drive_files is None and preferred_provider == "google_drive":
-                try:
-                    import google_drive_files as gdf
-                    google_drive_files = gdf
-                except Exception:
-                    pass
-            if google_drive_files:
-                try:
-                    logger.info(f"Uploading '{file_path}' privately to Google Drive...")
-                    file_info = google_drive_files.upload_private_file(
-                        file_path=file_path,
-                        folder_name=folder_name
-                    )
-                    if file_info:
-                        prov_name = "Google Drive" if not errors else "Google Drive (Fallback)"
-                        return file_info, prov_name, switched, "google_drive"
-                except Exception as e:
-                    errors["Google Drive"] = str(e)
-                    logger.warning(f"⚠️ Google Drive upload failed for '{file_path}': {e}. Trying fallback...")
-                    switched = True
-            else:
-                errors["Google Drive"] = "Google Drive is not initialized or configured"
-
-        elif prov == "pcloud":
-            if pcloud_utils is None:
-                try:
-                    import pcloud_utils as pcu
-                    pcloud_utils = pcu
-                except Exception:
-                    pass
-            if pcloud_utils:
-                try:
-                    logger.info(f"Uploading '{file_path}' privately to pCloud...")
-                    file_info = pcloud_utils.upload_private_file(
-                        file_path=file_path,
-                        folder_name=folder_name
-                    )
-                    if file_info:
-                        prov_name = "pCloud" if not errors else "pCloud (Fallback)"
-                        return file_info, prov_name, switched, "pcloud"
-                except Exception as e:
-                    errors["pCloud"] = str(e)
-                    logger.warning(f"⚠️ pCloud upload failed for '{file_path}': {e}.")
-                    switched = True
-            else:
-                errors["pCloud"] = "pCloud is not initialized or configured"
-
-    err_details = "\n".join([f"• {k}: {v}" for k, v in errors.items()])
-    raise RuntimeError(f"Cloud storage upload failed across all providers!\n\n{err_details}")
-
-
-def download_cloud_file_bytes(file_info):
-    """
-    Download file binary bytes from Google Drive or pCloud based on provider metadata.
-    file_info format: {"file_id": ..., "file_name": ..., "provider": "google_drive" | "pcloud"}
-    Returns: bytes
-    """
-    global google_drive_files, pcloud_utils
-    provider = file_info.get("provider")
-    file_id = file_info.get("file_id")
-
-    if provider == "google_drive":
-        if not google_drive_files:
-            try:
-                import google_drive_files as gdf
-                google_drive_files = gdf
-            except Exception:
-                raise RuntimeError("Google Drive module not loaded.")
-        return google_drive_files.download_file_bytes(file_id)
-    elif provider == "pcloud":
-        if not pcloud_utils:
-            try:
-                import pcloud_utils as pcu
-                pcloud_utils = pcu
-            except Exception:
-                raise RuntimeError("pCloud module not loaded.")
-        return pcloud_utils.download_file_bytes(file_id)
-    else:
-        raise ValueError(f"Unknown storage provider: {provider}")
-
-
-
-async def upload_to_drive(file_path, user_name, user_id):
-    """
-    Upload file to cloud storage with automatic fallback.
-    Maintained for backward compatibility.
-    """
-    file_info, _, _, _ = await upload_to_storage_with_fallback(file_path, user_name, user_id)
-    return file_info
-
 
 
 # ------------------ Start Command ------------------ #
@@ -1404,7 +1093,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=(
                     f"<b>{CRACKER_EMOJI}Report Downloader Bot{CRACKER_EMOJI}</b>\n\n"
                     f"To download your report, follow these two steps:\n"
-                    f"<tg-emoji emoji-id='5461033346152804686'>1️⃣</tg-emoji> First click on the button below and make the payment of {payment_amount}.\n"
+                    f"<tg-emoji emoji-id='5461033346152804686'>1️⃣</tg-emoji> First click on the button below and make the payment of {escape(payment_amount)}.\n"
                     f"<tg-emoji emoji-id='5469622950032321924'>2️⃣</tg-emoji> After payment download the report.\n\n"
                     f" Your User ID: <code>{user_id}</code> (tap to copy)\n\n"
                     f"{GREEN_TICK_EMOJI} Use this User ID on {payment_method} Payment Gateway."
@@ -1421,7 +1110,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=(
                     f"<b>{CRACKER_EMOJI}Report Downloader Bot{CRACKER_EMOJI}</b>\n\n"
                     f"To download your report, follow these two steps:\n"
-                    f"<tg-emoji emoji-id='5461033346152804686'>1️⃣</tg-emoji> First click on the button below and make the payment of {payment_amount}.\n"
+                    f"<tg-emoji emoji-id='5461033346152804686'>1️⃣</tg-emoji> First click on the button below and make the payment of {escape(payment_amount)}.\n"
                     f"<tg-emoji emoji-id='5469622950032321924'>2️⃣</tg-emoji> After payment download the report.\n\n"
                     f" Your User ID: <code>{user_id}</code> (tap to copy)\n\n"
                     f"{GREEN_TICK_EMOJI} Use this User ID on {payment_method} Payment Gateway."
@@ -1450,7 +1139,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await start(update, context)  # Call the start function
         return
 
+    if not query.data.startswith("download_"):
+        return
     user_id = query.data.replace("download_", "")
+    if str(query.from_user.id) != user_id:
+        await query.answer("This report belongs to another user.", show_alert=True)
+        return
 
     # Retrieve business connection ID to allow editing messages sent via business connection
     business_conn_id = None
@@ -1509,12 +1203,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 **kwargs
             )
 
-    await edit_msg(f"{RECYCLE_EMOJI}  Payment verifying. Please wait...", parse_mode="HTML")
+    await edit_msg(f"{RECYCLE_EMOJI} Payment verifying. Please wait...", parse_mode="HTML")
     report_links = load_report_links()  # Refresh from Firebase
-    target_user_key = str(user_id) if str(user_id) in report_links else user_id
-    if target_user_key in report_links:
-        region = report_links[target_user_key].get('region', 'indian')
-        amount = report_links[target_user_key].get('amount')
+    if user_id in report_links:
+        region = report_links[user_id].get('region', 'indian')
+        amount = report_links[user_id].get('amount')
 
         if region == "indian":
             payment_amount = f"Rs {amount}/-"
@@ -1548,104 +1241,46 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard.append([download_button])
         reply_markup = InlineKeyboardMarkup(keyboard)
 
-        invoice_amount = int(amount)
+        invoice_amount = amount
         # Both INR and USD regions are verified via the Razorpay payment gateway
         paid = await verify_payment(user_id, invoice_amount)
 
         if paid:
-            # Inform user we are fetching the report
-            await edit_msg(
-                f"<b>{CRACKER_EMOJI}PAYMENT VERIFIED!{CRACKER_EMOJI}</b>\n\n"
-                f"{NAMASTE_EMOJI} Thank you for making the payment.\n"
-                f"<tg-emoji emoji-id='5334885140147479028'>⏳</tg-emoji> Fetching your report from cloud storage...",
-                parse_mode="HTML"
-            )
-
-            user_report = report_links.get(target_user_key, report_links.get(user_id, {}))
-            stored_files = user_report.get("files", [])
-            business_conn_id = user_report.get("business_connection_id")
-            if not business_conn_id:
-                user_info = load_user_data().get(str(user_id), {})
-                business_conn_id = user_info.get("business_connection_id")
-
-            delivery_success = True
-            if stored_files:
-                for idx, file_meta in enumerate(stored_files):
-                    file_name = file_meta.get("file_name", f"Report_{idx + 1}.pdf")
-                    try:
-                        logger.info(f"Downloading {file_name} from {file_meta.get('provider')} for user {user_id}...")
-                        file_bytes = download_cloud_file_bytes(file_meta)
-                        doc_stream = io.BytesIO(file_bytes)
-                        doc_stream.name = file_name
-
-                        try:
-                            await context.bot.send_document(
-                                business_connection_id=business_conn_id,
-                                chat_id=user_id,
-                                document=doc_stream,
-                                filename=file_name
-                            )
-                            logger.info(f"Sent {file_name} to {user_id} via business connection.")
-                        except Exception as doc_conn_err:
-                            logger.warning(
-                                f"Failed sending document via business connection: {doc_conn_err}. Falling back to direct send."
-                            )
-                            doc_stream.seek(0)
-                            await context.bot.send_document(
-                                chat_id=user_id,
-                                document=doc_stream,
-                                filename=file_name
-                            )
-                            logger.info(f"Sent {file_name} to {user_id} directly (fallback).")
-                    except Exception as dl_err:
-                        logger.error(f"Failed to download/send file {file_name} to user {user_id}: {dl_err}", exc_info=True)
-                        delivery_success = False
-
-                if delivery_success:
-                    await edit_msg(
-                        f"<b>{CRACKER_EMOJI}PAYMENT VERIFIED{CRACKER_EMOJI}</b>\n\n"
-                        f"{NAMASTE_EMOJI} Thank you for making the payment.\n\n"
-                        f"{GREEN_TICK_EMOJI} <b>Your report has been sent above as a PDF document.</b>",
-                        parse_mode="HTML"
-                    )
-                else:
-                    await edit_msg(
-                        f"<b>{CRACKER_EMOJI}PAYMENT VERIFIED{CRACKER_EMOJI}</b>\n\n"
-                        f"{WARNING_EMOJI} There was an issue downloading one or more files.\n"
-                        f"Please contact Admin @coding_services.",
-                        parse_mode="HTML"
-                    )
-            elif user_report.get("links"):
-                # Backward compatibility for any legacy records
-                links_formatted = "\n".join(
-                    [f"📥 File {i + 1}: {link}" for i, link in enumerate(user_report["links"])]
-                )
-                await edit_msg(
-                    f"<b>{CRACKER_EMOJI}PAYMENT VERIFIED{CRACKER_EMOJI}</b>\n\n"
-                    f"{NAMASTE_EMOJI} Thank you for making the payment.\n\n"
-                    f"{GREEN_TICK_EMOJI} Download your report by clicking on the link below:\n\n"
-                    f"<b>⬇️ Report Download Links:</b>\n{links_formatted}",
-                    parse_mode="HTML"
-                )
-
+            await edit_msg(f"<b>{CRACKER_EMOJI}PAYMENT VERIFIED!{CRACKER_EMOJI}</b>\n\n"
+                           f"{NAMASTE_EMOJI} Thank you for making the payment.\n"
+                           f"<tg-emoji emoji-id='5334885140147479028'>⏳</tg-emoji> Fetching your report from Telegram storage...", parse_mode="HTML")
+            details = report_links[user_id]
             try:
-                deleted = False
+                if details.get("files"):
+                    for item in details["files"]:
+                        await deliver_report(context.bot, int(user_id), item, business_conn_id)
+                else:
+                    links = details.get("links") or []
+                    if not isinstance(links, list) or not links:
+                        raise ValueError("No stored reports found")
+                    await context.bot.send_message(chat_id=int(user_id),
+                        business_connection_id=business_conn_id,
+                        text="\n".join(links))
+            except Exception:
+                logger.exception("Report delivery failed; pending record retained")
+                await edit_msg(f"<b>{CRACKER_EMOJI}PAYMENT VERIFIED{CRACKER_EMOJI}</b>\n\n{WARNING_EMOJI} There was an issue delivering one or more files. Please retry or contact Admin @coding_services.", parse_mode="HTML", reply_markup=reply_markup)
+                return
+            # All files have been delivered; consume the matching payment now.
+            deleted = await delete_verified_payment(paid)
+            remove_report_links(user_id)
+            if not deleted:
                 try:
-                    del_user_url = f"{PAYMENT_CAPTURED_DETAILS_URL}/user_id/{user_id}"
-                    resp_u = requests.delete(url=del_user_url, timeout=5)
-                    if resp_u.status_code == 200:
-                        deleted = True
-                        logger.info(f"Successfully deleted sheet entry for user {user_id} via user_id column")
+                    await context.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=f"Payment cleanup failed for user {user_id}, amount {amount}. "
+                             "Report delivered. Check and remove the used payment in Google Sheets before accepting another order for this user."
+                    )
                 except Exception:
-                    pass
-
-                if not deleted:
-                    DELETED_CODES_URL = f"{PAYMENT_CAPTURED_DETAILS_URL}/amount/{invoice_amount}"
-                    response_del = requests.delete(url=DELETED_CODES_URL, timeout=5)
-                    response_del.raise_for_status()
-                    logger.info(f"Successfully deleted sheet entry for user {user_id} via amount")
-            except Exception as del_err:
-                logger.warning(f"Failed to delete verified entry from SheetDB: {del_err}")
+                    logger.exception("Could not notify admin about payment cleanup failure")
+            await edit_msg(f"<b>{CRACKER_EMOJI}PAYMENT VERIFIED{CRACKER_EMOJI}</b>\n\n"
+                           f"{NAMASTE_EMOJI} Thank you for making the payment.\n\n"
+                           f"{GREEN_TICK_EMOJI} <b>Your report has been sent above as a PDF document.</b>" if details.get("files") else
+                           f"{GREEN_TICK_EMOJI} Payment verified. Your report download links have been sent.", parse_mode="HTML")
 
             # Get the business connection ID from the report data (which we saved in Firestore)
             business_conn_id = report_links.get(str(user_id), {}).get("business_connection_id")
@@ -1653,53 +1288,37 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 user_info = load_user_data().get(str(user_id), {})
                 business_conn_id = user_info.get("business_connection_id")
 
-            # Send JOIN & SHARE message only if the user is not already subscribed to the channel
             try:
-                is_subscribed = await is_user_subscribed(context, CHANNEL_ID, user_id)
-            except Exception as sub_err:
-                logger.warning(f"Failed to check channel subscription for {user_id}: {sub_err}")
-                is_subscribed = False
-
-            if not is_subscribed:
-                try:
-                    await context.bot.send_message(
-                        business_connection_id=business_conn_id,
-                        chat_id=user_id,
-                        text=f"<b>{CRACKER_EMOJI}JOIN & SHARE{CRACKER_EMOJI}</b>\n\n"
-                             f"{GREEN_TICK_EMOJI} Please share and join our Telegram channel with your friends to stay updated "
-                             f"about our products and services and also for weekly giveaways🎁\n\n"
-                             f"{TELEGRAM_EMOJI} Join our Telegram channel: https://t.me/+66qt38tocAI0ZWI1",
-                        parse_mode="HTML"
-                    )
-                    logger.info(f"Sent join & share message to {user_id} via business connection")
-                except Exception as conn_err:
-                    logger.warning(
-                        f"Failed sending join & share message to {user_id} via business connection: {conn_err}. Attempting direct send.")
-                    # Fallback to direct send
-                    try:
-                        await context.bot.send_message(
-                            chat_id=user_id,
-                            text=f"<b>{CRACKER_EMOJI}JOIN & SHARE{CRACKER_EMOJI}</b>\n\n"
-                                 f"{GREEN_TICK_EMOJI} Please share and join our Telegram channel with your friends to stay updated "
-                                 f"about our products and services and also for weekly giveaways🎁\n\n"
-                                 f"{TELEGRAM_EMOJI} Join our Telegram channel: https://t.me/+66qt38tocAI0ZWI1",
-                            parse_mode="HTML"
-                        )
-                        logger.info(f"Sent join & share message to {user_id} directly (fallback)")
-                    except Exception as direct_err:
-                        logger.warning(f"Failed sending join & share message to {user_id} directly: {direct_err}")
-
-            else:
-                logger.info(f"User {user_id} is already subscribed to channel {CHANNEL_ID}. Skipping JOIN & SHARE message.")
-
+                await context.bot.send_message(
+                    business_connection_id=business_conn_id,
+                    chat_id=user_id,
+                    text=f"<b>{CRACKER_EMOJI}JOIN & SHARE{CRACKER_EMOJI}</b>\n\n"
+                         f"{GREEN_TICK_EMOJI} Please share and join our Telegram channel with your friends to stay updated "
+                         f"about our products and services and also for weekly giveaways🎁\n\n"
+                         f"{TELEGRAM_EMOJI} Join our Telegram channel: https://t.me/+66qt38tocAI0ZWI1",
+                    parse_mode="HTML"
+                )
+                logger.info(f"Sent join & share message to {user_id} via business connection")
+            except Exception as conn_err:
+                logger.warning(
+                    f"Failed sending join & share message to {user_id} via business connection: {conn_err}. Attempting direct send.")
+                # Fallback to direct send
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=f"<b>{CRACKER_EMOJI}JOIN & SHARE{CRACKER_EMOJI}</b>\n\n"
+                         f"{GREEN_TICK_EMOJI} Please share and join our Telegram channel with your friends to stay updated "
+                         f"about our products and services and also for weekly giveaways🎁\n\n"
+                         f"{TELEGRAM_EMOJI} Join our Telegram channel: https://t.me/+66qt38tocAI0ZWI1",
+                    parse_mode="HTML"
+                )
+                logger.info(f"Sent join & share message to {user_id} directly (fallback)")
             remove_user_data(user_id)
-            remove_report_links(user_id)
             load_report_links()  # Refresh from Firebase
 
         else:
             await edit_msg(
                 f"<b>{CROSS_EMOJI} PAYMENT NOT VERIFIED YET {CROSS_EMOJI}</b>\n\n"
-                f"We could not verify your payment of <b>{payment_amount}</b> at this moment.\n\n"
+                f"We could not verify your payment of <b>{escape(payment_amount)}</b> at this moment.\n\n"
                 f"<tg-emoji emoji-id='5461033346152804686'>1️⃣</tg-emoji> If you have not paid yet, please make the payment first using the button below.\n"
                 f"<tg-emoji emoji-id='5469622950032321924'>2️⃣</tg-emoji> If you have already paid, it may take 1-2 minutes to register. Please try clicking <b>📥 Download Report</b> again in a few moments.\n\n"
                 f"{GREEN_TICK_EMOJI} Your User ID: <code>{user_id}</code> (tap to copy)\n"
@@ -1731,27 +1350,14 @@ async def show_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for chat_id, details in report_links.items():
         name = users.get(chat_id, {}).get("name", "Unknown")
         # user_link = f"🆔 User ID:<a href='tg://user?id={chat_id}'>{chat_id}</a>"
-        files = details.get("files", [])
-        links = details.get("links", [])
-        amount = details.get("amount", "Unknown")
-        region = details.get("region", "indian")
-        payment_amount = f"Rs {amount}/-" if region == "indian" else f"${amount}"
-
-        if files:
-            file_lines = "\n".join(
-                [f"📄 File {i + 1}: {f.get('file_name', 'Report')} ({f.get('provider', 'cloud')})"
-                 for i, f in enumerate(files)]
-            )
-        elif links:
-            file_lines = "\n".join([f"📥 File {i + 1}: {link}" for i, link in enumerate(links)])
-        else:
-            file_lines = "📁 No files found."
+        amount = details.get("amount", "N/A")
+        link_lines = describe_reports(details)
 
         messages.append(
             f"<b>👤 Name:</b> <a href='tg://user?id={chat_id}'> {name}</a>\n"
             f"<b>🆔 User ID:</b> <code>{chat_id}</code>\n"
-            f"<b>💰 Amount:</b> {payment_amount}\n"
-            f"{file_lines}\n"
+            f"<b>💰 Amount:</b> Rs {amount}/-\n"
+            f"{link_lines}\n"
         )
 
     final_report = "\n\n".join(messages)
@@ -1777,7 +1383,8 @@ async def delete_user_report(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
     else:
         await update.message.reply_text(
-            f"{WARNING_EMOJI} No data found for user ID {user_id}.",
+            f"{WARNING_EMOJI} No data found for user ID {escape(str(user_id))}.",
+            parse_mode="HTML",
             reply_markup=get_admin_keyboard()
         )
     return ConversationHandler.END
@@ -1787,7 +1394,7 @@ async def delete_user_report(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def show_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.message.from_user.id
     if user_id != ADMIN_ID:
-        await update.message.reply_text("🚫 You are not authorized to use this command.")
+        await update.message.reply_text(f"{CANCEL_EMOJI} You are not authorized to use this command.", parse_mode="HTML")
         return ConversationHandler.END
 
     users = load_user_data()
@@ -1830,7 +1437,8 @@ async def delete_user_by_chat_id(update: Update, context: ContextTypes.DEFAULT_T
             return ConversationHandler.END
 
     await update.message.reply_text(
-        f"{WARNING_EMOJI} No user found with business_chat_id {chat_id_to_delete}.",
+        f"{WARNING_EMOJI} No user found with business_chat_id {escape(str(chat_id_to_delete))}.",
+            parse_mode="HTML",
         reply_markup=get_admin_keyboard()
     )
     return ConversationHandler.END
@@ -1856,7 +1464,8 @@ Commands available:
 async def main():
     """ Main function to start the bot """
     application = Application.builder().token(TOKEN).build()
-
+    from telegram_storage import storage_channel_id
+    storage_channel_id()
     cancel_filter = filters.Text([CANCEL_BUTTON_TEXT, "🚫 Cancel", "Cancel"])
     upload_filter = filters.Text([UPLOAD_BUTTON_TEXT, "⬆️ Upload", "Upload"])
     show_reports_filter = filters.Text([SHOW_REPORTS_BUTTON_TEXT, "📜 Show Reports", "Show Reports"])
