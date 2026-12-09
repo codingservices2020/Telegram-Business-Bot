@@ -3,11 +3,11 @@ import os
 import json
 import firebase_admin
 from firebase_admin import credentials, firestore
-from pathlib import Path
 from dotenv import load_dotenv
 
-ENV_PATH = Path(__file__).resolve().parent / ".env"
-load_dotenv(dotenv_path=ENV_PATH)
+
+# Load environment variables
+load_dotenv()
 
 DB_FILE_NAME = "testing_database"  # Define the firebase database file
 # DB_FILE_NAME = "Reports_Download_links"  # Define the firebase database file
@@ -36,17 +36,16 @@ db = firestore.client()
 
 
 def save_report_links(user_id, amount, links, region="indian", paypal_order_id=None, paypal_approve_url=None, business_connection_id=None, files=None):
-    """Save user subscription to Firestore (supports PayPal order ID for non-Indian users and direct files)"""
+    """Save user subscription to Firestore (supports PayPal order ID for non-Indian users)"""
     doc_ref = db.collection(DB_FILE_NAME).document(str(user_id))
 
     data = {
         "amount": amount,
-        "links": links if links is not None else [],
+        "links": links,
+        "files": files or [],
+        "storage_provider": "telegram" if files else "legacy",
         "region": region,
     }
-
-    if files:
-        data["files"] = files
 
     if business_connection_id:
         data["business_connection_id"] = business_connection_id
