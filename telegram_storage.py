@@ -61,6 +61,6 @@ async def deliver_report(bot, user_id, item, business_connection_id=None):
 def describe_reports(details):
     files = details.get("files") or []
     if files:
-        return "\n".join(f"📄 {i}. {escape(str(f.get('file_name', 'Report')))}" for i, f in enumerate(files, 1))
+        return "\n".join(f"📄 File {i}: {escape(str(f.get('file_name', 'Report')))}" for i, f in enumerate(files, 1))
     links = details.get("links") or []
     return "\n".join(escape(str(link)) for link in links) if isinstance(links, list) and links else "No reports found."
