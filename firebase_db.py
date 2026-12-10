@@ -9,8 +9,8 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
-DB_FILE_NAME = "testing_database"  # Define the firebase database file
-# DB_FILE_NAME = "Reports_Download_links"  # Define the firebase database file
+# DB_FILE_NAME = "testing_database"  # Define the firebase database file
+DB_FILE_NAME = "Reports_Data"  # Define the firebase database file
 
 # Build the Firebase credentials dictionary dynamically
 firebase_config = {
@@ -137,3 +137,19 @@ def get_latest_users(limit=4):
     except Exception as e:
         print(f"Firestore Error: {e}")
         return []
+
+
+# Persistent topic mapping, separate from pending reports and user suggestions.
+def _topic_ref(group_id, user_id):
+    return db.collection("telegram_report_topics").document(f"{group_id}_{user_id}")
+
+def load_customer_topic(group_id, user_id):
+    snapshot = _topic_ref(group_id, user_id).get()
+    return int(snapshot.to_dict()["topic_id"]) if snapshot.exists else None
+
+def save_customer_topic(group_id, user_id, topic_id, name):
+    _topic_ref(group_id, user_id).set({
+        "group_id": int(group_id), "user_id": str(user_id),
+        "topic_id": int(topic_id), "name": str(name),
+        "created_at": firestore.SERVER_TIMESTAMP,
+    })
