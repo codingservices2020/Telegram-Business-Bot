@@ -41,7 +41,7 @@ from firebase_db import save_report_links, load_report_links, remove_report_link
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyParameters, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler, \
     CallbackQueryHandler  # , CallbackContext, TypeHandler
-from telegram_storage import store_report, deliver_report, describe_reports
+from telegram_storage import store_report, deliver_report, describe_reports, get_customer_topic, storage_group_id, validate_storage_group
 from html import escape
 from urllib.parse import quote
 
@@ -477,6 +477,10 @@ async def handle_all_updates(update: Update, context: ContextTypes.DEFAULT_TYPE)
         is_business = True
     elif update.message:
         bm = update.message
+
+    # Storage group documents must never enter the customer intake workflow.
+    if bm and bm.chat.type != "private":
+        return
 
     if bm and bm.document:
         # Ignore documents sent by the admin (from_user.id is ADMIN_ID) or in the admin's private chat
@@ -948,8 +952,9 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await context.bot.send_message(chat_id=chat_id, text=f"{RECYCLE_EMOJI} Uploading reports to Telegram...", parse_mode="HTML")
     files = []
     try:
+        topic_id = await get_customer_topic(context.bot, user_id, name)
         for path, _ in context.user_data["files"]:
-            files.append(await store_report(context.bot, path))
+            files.append(await store_report(context.bot, path, topic_id))
         save_report_links(user_id, amount, [], region,
                           business_connection_id=business_conn_id, files=files)
     except Exception as exc:
@@ -1464,8 +1469,7 @@ Commands available:
 async def main():
     """ Main function to start the bot """
     application = Application.builder().token(TOKEN).build()
-    from telegram_storage import storage_channel_id
-    storage_channel_id()
+    storage_group_id()
     cancel_filter = filters.Text([CANCEL_BUTTON_TEXT, "🚫 Cancel", "Cancel"])
     upload_filter = filters.Text([UPLOAD_BUTTON_TEXT, "⬆️ Upload", "Upload"])
     show_reports_filter = filters.Text([SHOW_REPORTS_BUTTON_TEXT, "📜 Show Reports", "Show Reports"])
@@ -1612,6 +1616,11 @@ async def main():
     # application.run_polling()
 
     await application.initialize()
+    try:
+        await validate_storage_group(application.bot)
+    except Exception:
+        await application.shutdown()
+        raise
     await application.bot.delete_webhook(
         drop_pending_updates=True
     )
