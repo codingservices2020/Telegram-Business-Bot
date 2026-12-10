@@ -966,7 +966,7 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     global report_links
     report_links = load_report_links()
-    links_formatted = describe_reports({"files": files})
+    links_formatted = describe_reports({"files": files}).replace("📄 ", f"{PDF_FILE_EMOJI} ")
 
     if region == "indian":
         payment_amount = f"Rs {amount}/-"
